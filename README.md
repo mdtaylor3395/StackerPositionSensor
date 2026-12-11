@@ -18,7 +18,7 @@ The web page has no login, so anyone on the network can change settings (the sam
 pio run -t upload     # hold BOOT on the Main Board while it connects; auto-reset doesn't work
 pio device monitor
 ```
-Serial commands: `c` start cal, `f` finish cal, `x` clear cal, `r` toggle raw output, `i` IP/status (incl. GPS), `n` reset network to DHCP (use if a static IP locks you out), `g` one-time GPS rover address change, `?` help.
+Serial commands: `c` start cal, `f` finish cal, `x` clear cal, `r` toggle raw output, `i` IP/status (incl. GPS), `n` reset network to DHCP (use if a static IP locks you out), `g` one-time GPS rover address change, `d` toggle GPS library error output, `?` help.
 
 ## GPS heading (moving-base RTK)
 Two ZED-F9P receivers measure the vector from the **base** antenna to the **rover** antenna to within about a centimetre,
@@ -35,6 +35,8 @@ head/discharge end, or set the GPS heading offset (HR116) to 180. Use the same a
 Keep the boards near the ESP32 and run antenna coax out to the two antenna positions: I²C does not work reliably over metres of Qwiic cable.
 
 Both modules are configured at every boot (RAM/BBR only, except the address). A module that stops reporting is reconfigured every 10 s.
+The modules are polled from their own task (core 0), so a blocking DHCP retry in the main loop doesn't interrupt them.
+The rover only sends relative-position data (and so a heading) while it receives corrections from the base.
 **Only use the heading while GPS status bit 2 (heading valid) is set**: it means RTK fixed, heading valid and data less than 2 s old.
 When it clears, register 20 holds the last good value.
 

@@ -8,6 +8,10 @@
 // Heading = direction from the base antenna to the rover antenna, + GPS heading offset.
 // Both modules are configured in RAM/BBR at every connect, so a replacement module
 // works without a separate setup tool (except the one-time I2C address change).
+//
+// The modules are polled from their own FreeRTOS task, so a blocking call in loop()
+// (e.g. a DHCP retry, which can take ~10 s) doesn't starve them. The I2C bus and the
+// GPS state below are shared with loop(): everything touching either holds BusLock.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -18,6 +22,17 @@
 
 static SFE_UBLOX_GNSS base, rover;
 static Preferences gpsPrefs;
+
+// ----------------------------- Shared I2C bus lock -------------------------
+// Recursive, so a function holding the lock can call another that takes it.
+static SemaphoreHandle_t busMutex() {
+  static SemaphoreHandle_t m = xSemaphoreCreateRecursiveMutex();
+  return m;
+}
+void busLock()   { xSemaphoreTakeRecursive(busMutex(), portMAX_DELAY); }
+void busUnlock() { xSemaphoreGiveRecursive(busMutex()); }
+
+static void gpsTask(void*);
 
 static int16_t headingOffset = 0;  // x10 deg, HR GPS_C_HEADING_OFFSET
 
@@ -32,8 +47,10 @@ static uint16_t relCount = 0;
 
 // Callbacks: the library copies each message, then calls these from checkCallbacks().
 static void onRel(UBX_NAV_RELPOSNED_data_t* d)  { rel = *d; haveRel = true; relMs = millis(); relCount++; }
-static void onBasePvt(UBX_NAV_PVT_data_t* d)    { basePvt = *d; haveBasePvt = true; basePvtMs = millis(); }
-static void onRoverPvt(UBX_NAV_PVT_data_t* d)   { roverPvt = *d; haveRoverPvt = true; roverPvtMs = millis(); }
+static void onBasePvt(UBX_NAV_PVT_data_t* d);
+static uint32_t basePvtCount = 0, roverPvtCount = 0;
+static void onRoverPvt(UBX_NAV_PVT_data_t* d)   { roverPvt = *d; haveRoverPvt = true; roverPvtMs = millis(); roverPvtCount++; }
+static void onBasePvt(UBX_NAV_PVT_data_t* d)    { basePvt = *d; haveBasePvt = true; basePvtMs = millis(); basePvtCount++; }
 
 // ----------------------------- Module setup --------------------------------
 static bool configureBase() {
@@ -80,17 +97,25 @@ static bool configureRover() {
 void gpsBegin() {
   gpsPrefs.begin("gps", false);
   headingOffset = gpsPrefs.getShort("hdgOfs", 0);
-  baseOk = configureBase();
-  roverOk = configureRover();
+  {
+    BusGuard g;
+    baseOk = configureBase();
+    roverOk = configureRover();
+    lastBaseTry = lastRoverTry = millis();
+  }
   if (!baseOk)  Serial.printf("GPS base not found at 0x%02X\n", GPS_BASE_ADDR);
   if (!roverOk) Serial.printf("GPS rover not found at 0x%02X (send 'g' with only one module connected to move it there)\n", GPS_ROVER_ADDR);
-  lastBaseTry = lastRoverTry = millis();
+  // Core 0: loop() runs on core 1, so GPS polling continues while loop() blocks.
+  xTaskCreatePinnedToCore(gpsTask, "gps", 8192, nullptr, 1, nullptr, 0);
 }
 
-void gpsService() {
-  uint32_t now = millis();
+// Called with the bus lock held.
+static void gpsService() {
   if (baseOk)  { base.checkUblox();  base.checkCallbacks(); }
   if (roverOk) { rover.checkUblox(); rover.checkCallbacks(); }
+  // Read the time only now: the callbacks above stamp messages with millis(), and a
+  // timestamp newer than 'now' would wrap the unsigned age to ~49 days ("stale").
+  uint32_t now = millis();
 
   // A module that stops reporting is reconnected and reconfigured: this also covers
   // a module that lost power (RAM config gone) or was swapped out. PVT is sent every
@@ -103,7 +128,15 @@ void gpsService() {
   }
   if (roverStale && now - lastRoverTry > GPS_RETRY_MS) {
     lastRoverTry = now;
+    Serial.printf("GPS rover silent for %ld ms, reconfiguring\n", haveRoverPvt ? (long)(now - roverPvtMs) : -1L);
     roverOk = configureRover();
+  }
+}
+
+static void gpsTask(void*) {
+  for (;;) {
+    { BusGuard g; gpsService(); }
+    vTaskDelay(pdMS_TO_TICKS(10));  // the library itself only polls the modules every ~50 ms
   }
 }
 
@@ -117,6 +150,7 @@ static uint16_t u16(float v) { return (uint16_t)constrain(lroundf(v), 0L, 65535L
 static bool fresh(bool have, uint32_t t) { return have && millis() - t <= GPS_STALE_MS; }
 
 uint16_t gpsStatus() {
+  BusGuard g;
   bool relFresh = fresh(haveRel, relMs);
   uint16_t st = 0;
   if (baseOk) st |= GPS_ST_BASE_OK;
@@ -147,6 +181,7 @@ static void relMm(float& n, float& e, float& d, float& len) {
 void gpsRegisters(uint16_t out[GPS_REG_COUNT]) {
   // The heading keeps its last value when it goes invalid: always check status bit 2.
   static uint16_t lastHeading = 0;
+  BusGuard g;
   uint16_t st = gpsStatus();
   float n = 0, e = 0, d = 0, len = 0;
   if (haveRel) relMm(n, e, d, len);
@@ -176,8 +211,7 @@ void gpsRegisters(uint16_t out[GPS_REG_COUNT]) {
 }
 
 size_t gpsJson(char* buf, size_t len) {
-  float n = 0, e = 0, d = 0, l = 0;
-  if (haveRel) relMm(n, e, d, l);
+  BusGuard g;
   return snprintf(buf, len,
                   "\"gps\":{\"hdgRaw\":%.2f,\"lat\":%.7f,\"lon\":%.7f,\"alt\":%.2f,"
                   "\"baseFix\":%d,\"roverFix\":%d}",
@@ -201,6 +235,7 @@ bool gpsWriteConfig(uint16_t a, int16_t v) {
 // Both modules ship at 0x42, so only ONE may be on the bus while this runs,
 // otherwise both would take the new address.
 void gpsMoveToRoverAddress() {
+  BusGuard g;  // also pauses the GPS task
   Serial.println("GPS address change: only ONE GPS module may be connected right now.");
   static SFE_UBLOX_GNSS m;  // static: the library allocates buffers it never frees
   if (m.begin(Wire, GPS_ROVER_ADDR, 500)) {
@@ -229,8 +264,23 @@ void gpsMoveToRoverAddress() {
   haveRel = haveBasePvt = haveRoverPvt = false;
 }
 
+void gpsToggleDebug() {
+  BusGuard g;
+  static bool on = false;
+  on = !on;
+  if (on) { base.enableDebugging(Serial, true); rover.enableDebugging(Serial, true); }  // limited: errors only
+  else    { base.disableDebugging(); rover.disableDebugging(); }
+  Serial.printf("GPS library debug %s\n", on ? "ON" : "off");
+}
+
 void gpsPrintInfo() {
+  BusGuard g;
   uint16_t st = gpsStatus();
+  uint32_t now = millis();
+  Serial.printf("GPS messages since boot: base PVT %lu (age %ld ms), rover PVT %lu (age %ld ms), rover RELPOSNED %u (age %ld ms)\n",
+                basePvtCount, haveBasePvt ? (long)(now - basePvtMs) : -1L,
+                roverPvtCount, haveRoverPvt ? (long)(now - roverPvtMs) : -1L,
+                relCount, haveRel ? (long)(now - relMs) : -1L);
   Serial.printf("GPS base %s (SV %d, fix %d), rover %s (SV %d, fix %d), RTK %s, heading %s",
                 baseOk ? "ok" : "MISSING", haveBasePvt ? basePvt.numSV : 0, haveBasePvt ? basePvt.fixType : 0,
                 roverOk ? "ok" : "MISSING", haveRoverPvt ? roverPvt.numSV : 0, haveRoverPvt ? roverPvt.fixType : 0,

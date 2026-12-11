@@ -43,8 +43,13 @@ enum GpsStatus : uint16_t {
   GPS_ST_STALE         = 1 << 9,  // no relative position from the rover for 2 s
 };
 
-void gpsBegin();
-void gpsService();
+// The I2C bus is shared between loop() (compass sensors) and the GPS task.
+// Hold this around any Wire traffic. Recursive.
+void busLock();
+void busUnlock();
+struct BusGuard { BusGuard() { busLock(); } ~BusGuard() { busUnlock(); } };
+
+void gpsBegin();                         // configures the modules and starts the GPS task
 uint16_t gpsStatus();
 void gpsRegisters(uint16_t out[GPS_REG_COUNT]);
 size_t gpsJson(char* buf, size_t len);   // writes "\"gps\":{...}"
@@ -52,3 +57,4 @@ int16_t gpsReadConfig(uint16_t addr);
 bool gpsWriteConfig(uint16_t addr, int16_t value);
 void gpsMoveToRoverAddress();            // serial 'g': one-time I2C address change
 void gpsPrintInfo();
+void gpsToggleDebug();                   // serial 'd': u-blox library debug output (errors only)

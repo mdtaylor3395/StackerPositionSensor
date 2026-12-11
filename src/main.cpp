@@ -234,10 +234,15 @@ bool initMag() {
 
 void sample() {
   float a[3] = {0, 0, 0}, m[3] = {0, 0, 0};
+  // A missing sensor is retried every few seconds, not every sample: the bus is shared with the GPS modules.
+  static uint32_t lastAccTry = 0, lastMagTry = 0;
+  constexpr uint32_t SENSOR_RETRY_MS = 5000;
+  BusGuard bus;  // whole sample: it's short, and the GPS task polls the same bus
 
   if (accOk && accel.getSensorData() == BMA400_OK) {
     a[0] = accel.data.accelX * 1000; a[1] = accel.data.accelY * 1000; a[2] = accel.data.accelZ * 1000;
-  } else {
+  } else if (accOk || millis() - lastAccTry >= SENSOR_RETRY_MS) {
+    lastAccTry = millis();
     accOk = initAccel();
   }
 
@@ -247,7 +252,8 @@ void sample() {
     m[0] = ((int32_t)rx - 131072) * (8000.f / 131072.f);
     m[1] = ((int32_t)ry - 131072) * (8000.f / 131072.f);
     m[2] = ((int32_t)rz - 131072) * (8000.f / 131072.f);
-  } else {
+  } else if (magOk || millis() - lastMagTry >= SENSOR_RETRY_MS) {
+    lastMagTry = millis();
     magOk = initMag();
   }
   rawAcc = {a[0], a[1], a[2]};
@@ -452,18 +458,22 @@ void handleSerial() {
                     Ethernet.linkStatus() == LinkON ? "up" : "down", net.dhcp ? "DHCP" : "static");
       gpsPrintInfo();
       break;
+    case 'd':
+      gpsToggleDebug();
+      break;
     case 'g':
       gpsMoveToRoverAddress();
       scanI2C();
       break;
     case '?': case 'h':
       Serial.println("c=start cal  f=finish cal  x=clear cal  r=toggle raw  i=info  n=reset network to DHCP\n"
-                     "g=move the ONLY connected GPS module from 0x42 to 0x43 (one-time rover setup)");
+                     "g=move the ONLY connected GPS module from 0x42 to 0x43 (one-time rover setup)  d=toggle GPS library error output");
       break;
   }
 }
 
 void scanI2C() {
+  BusGuard bus;
   Serial.print("I2C devices:");
   for (uint8_t a = 1; a < 127; a++) {
     Wire.beginTransmission(a);
@@ -509,7 +519,6 @@ void loop() {
     gpsRegisters(gpsLive);
     for (uint16_t i = 0; i < GPS_REG_COUNT; i++) { mb.Ireg(GPS_REG_BASE + i, gpsLive[i]); mb.Hreg(GPS_REG_BASE + i, gpsLive[i]); }
   }
-  gpsService();
   serviceEthernet();
   handleSerial();
 }
