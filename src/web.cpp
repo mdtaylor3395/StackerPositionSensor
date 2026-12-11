@@ -40,7 +40,7 @@ static void sendText(EthernetClient& c, int code, const char* type, const char* 
   sendAll(c, (const uint8_t*)body, len);
 }
 static void sendStatus(EthernetClient& c) {
-  static char buf[1400];
+  static char buf[2048];
   size_t n = buildStatusJson(buf, sizeof(buf));
   sendHeader(c, 200, "application/json", n);
   sendAll(c, (const uint8_t*)buf, n);

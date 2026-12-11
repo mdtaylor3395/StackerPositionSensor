@@ -38,9 +38,15 @@ enum : uint16_t {
   C_COMMAND,            // write: 1 start cal, 2 finish cal, 3 cancel cal, 4 clear cal
   C_ACC_MAP_X, C_ACC_MAP_Y, C_ACC_MAP_Z,  // body axis <- sensor axis: +-1=X, +-2=Y, +-3=Z
   C_MAG_MAP_X, C_MAG_MAP_Y, C_MAG_MAP_Z,
+  C_GPS_HEADING_OFFSET, // x10 degrees, added to the GPS heading (stored separately, see gps.cpp)
   C_END
 };
 constexpr uint16_t C_COUNT = C_END - C_DECLINATION;
+static_assert(C_GPS_HEADING_OFFSET == GPS_C_HEADING_OFFSET, "GPS config register mismatch");
+static_assert(GPS_REG_BASE >= R_LIVE_COUNT, "GPS registers overlap compass registers");
+// GPS live data: GPS_REG_BASE .. GPS_REG_BASE+GPS_REG_COUNT-1 (see gps.cpp / README).
+// Addresses between the compass block and the GPS block read as 0, so 0..37 can be read in one request.
+uint16_t gpsLive[GPS_REG_COUNT];
 
 enum Status : uint16_t {
   ST_ACC_OK = 1, ST_MAG_OK = 2, ST_CALIBRATING = 4, ST_CAL_STORED = 8, ST_CAL_REJECTED = 16
@@ -121,6 +127,7 @@ int16_t readConfigRegister(uint16_t a) {
     case C_FILTER: return cfg.filter;
     case C_ACC_MAP_X: case C_ACC_MAP_Y: case C_ACC_MAP_Z: return cfg.accMap[a - C_ACC_MAP_X];
     case C_MAG_MAP_X: case C_MAG_MAP_Y: case C_MAG_MAP_Z: return cfg.magMap[a - C_MAG_MAP_X];
+    case C_GPS_HEADING_OFFSET: return gpsReadConfig(a);
     default: return 0;
   }
 }
@@ -190,6 +197,10 @@ bool writeConfigRegister(uint16_t a, int16_t v) {
       filterPrimed = false;
       break;
     }
+    case C_GPS_HEADING_OFFSET:
+      gpsWriteConfig(a, v);
+      setHregInternal(a, (uint16_t)readConfigRegister(a));
+      return true;
     default: return false;
   }
   if (validMap(cfg.accMap) && validMap(cfg.magMap)) saveConfig();
@@ -318,7 +329,12 @@ size_t buildStatusJson(char* buf, size_t len) {
   };
   add("{\"live\":[");
   for (int i = 0; i < R_LIVE_COUNT; i++) add(i ? ",%d" : "%d", (i == R_STATUS || i >= R_COUNTER) ? (int)live[i] : (int)(int16_t)live[i]);
-  add("],\"cfg\":{");
+  add("],\"gpsLive\":[");
+  // Signed registers: pitch (3) and rel N/E/D (4..6), relative to GPS_REG_BASE.
+  for (int i = 0; i < GPS_REG_COUNT; i++) add(i ? ",%d" : "%d", (i >= 3 && i <= 6) ? (int)(int16_t)gpsLive[i] : (int)gpsLive[i]);
+  add("],");
+  if (n < len) n += gpsJson(buf + n, len - n);
+  add(",\"cfg\":{");
   for (uint16_t a = C_DECLINATION; a < C_END; a++) add(a == C_DECLINATION ? "\"%u\":%d" : ",\"%u\":%d", a, readConfigRegister(a));
   add("},\"raw\":{\"acc\":[%.0f,%.0f,%.0f],\"mag\":[%.1f,%.1f,%.1f]}",
       rawAcc.x, rawAcc.y, rawAcc.z, rawMag.x, rawMag.y, rawMag.z);
@@ -432,9 +448,15 @@ void handleSerial() {
       Serial.print("IP: "); Serial.println(ethUp ? Ethernet.localIP() : IPAddress(0, 0, 0, 0));
       Serial.printf("accel %s, mag %s, link %s, %s\n", accOk ? "ok" : "MISSING", magOk ? "ok" : "MISSING",
                     Ethernet.linkStatus() == LinkON ? "up" : "down", net.dhcp ? "DHCP" : "static");
+      gpsPrintInfo();
+      break;
+    case 'g':
+      gpsMoveToRoverAddress();
+      scanI2C();
       break;
     case '?': case 'h':
-      Serial.println("c=start cal  f=finish cal  x=clear cal  r=toggle raw  i=info  n=reset network to DHCP");
+      Serial.println("c=start cal  f=finish cal  x=clear cal  r=toggle raw  i=info  n=reset network to DHCP\n"
+                     "g=move the ONLY connected GPS module from 0x42 to 0x43 (one-time rover setup)");
       break;
   }
 }
@@ -463,12 +485,13 @@ void setup() {
   accOk = initAccel();
   magOk = initMag();
   Serial.printf("BMA400 %s, MMC5983MA %s\n", accOk ? "ok" : "NOT FOUND", magOk ? "ok" : "NOT FOUND");
+  gpsBegin();
 
   initEthernet();
 
   mb.server(MODBUS_PORT);
-  mb.addIreg(0, 0, R_LIVE_COUNT);
-  mb.addHreg(0, 0, R_LIVE_COUNT);
+  mb.addIreg(0, 0, GPS_REG_BASE + GPS_REG_COUNT);   // compass, reserved gap, GPS
+  mb.addHreg(0, 0, GPS_REG_BASE + GPS_REG_COUNT);
   mb.addHreg(C_DECLINATION, 0, C_COUNT);
   publishConfig();
   mb.onSetHreg(C_DECLINATION, onConfigWrite, C_COUNT);
@@ -481,7 +504,10 @@ void loop() {
   if (millis() - lastSample >= SAMPLE_PERIOD_MS) {
     lastSample = millis();
     sample();
+    gpsRegisters(gpsLive);
+    for (uint16_t i = 0; i < GPS_REG_COUNT; i++) { mb.Ireg(GPS_REG_BASE + i, gpsLive[i]); mb.Hreg(GPS_REG_BASE + i, gpsLive[i]); }
   }
+  gpsService();
   serviceEthernet();
   handleSerial();
 }
