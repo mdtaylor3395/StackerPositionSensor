@@ -430,6 +430,8 @@ void serviceEthernet() {
 }
 
 // ----------------------------- Serial console ------------------------------
+void scanI2C();
+
 void handleSerial() {
   if (!Serial.available()) return;
   char c = Serial.read();
